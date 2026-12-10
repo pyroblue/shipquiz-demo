@@ -1,0 +1,71 @@
+name: shipquiz
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  quiz:
+    # Runs on a push to the pull request, on a reply from its author, and when
+    # the author ticks "lock it in" (or, on older comments, "try fresh
+    # questions") in the quiz comment. Ticking an answer box on its own, or a
+    # comment from anyone else (a reviewer, a deploy bot), doesn't start a run.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && (
+        (github.event.action == 'created' &&
+          github.event.comment.user.login == github.event.issue.user.login &&
+          !contains(github.event.comment.body, '<!-- shipquiz')) ||
+        (github.event.action == 'edited' &&
+          github.event.comment.user.login == 'github-actions[bot]' &&
+          github.event.sender.login == github.event.issue.user.login &&
+          (contains(github.event.comment.body, '- [x] **Final answer') || contains(github.event.comment.body, '- [x] **Try fresh questions')))
+      ))
+    # One run per pull request at a time, so two runs never rewrite the quiz
+    # comment over each other. This sits on the job, not the workflow, so
+    # comments that skip the job don't take a place in the queue.
+    concurrency:
+      group: shipquiz-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve checkout ref
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "ref=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=refs/pull/${{ github.event.issue.number }}/head" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ steps.target.outputs.ref }}
+
+      - name: Install shipquiz
+        run: |
+          curl -fsSL https://shipquiz.com/install.sh | sh -s -- --no-setup
+          echo "$HOME/.shipquiz/bin" >> "$GITHUB_PATH"
+
+      - name: Run the quiz
+        env:
+          SHIPQUIZ_LLM_API_KEY: ${{ secrets.SHIPQUIZ_LLM_API_KEY }}
+          SHIPQUIZ_PROVIDER: ${{ secrets.SHIPQUIZ_PROVIDER || 'anthropic' }}
+          SHIPQUIZ_MODEL: ${{ secrets.SHIPQUIZ_MODEL || 'claude-sonnet-5-5' }}
+          SHIPQUIZ_BASE_URL: ${{ secrets.SHIPQUIZ_BASE_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$SHIPQUIZ_LLM_API_KEY" ]; then
+            echo "::warning::shipquiz: SHIPQUIZ_LLM_API_KEY is not set, so this quiz was skipped"
+            exit 0
+          fi
+          shipquiz action-run
